@@ -35,7 +35,7 @@ class Job(Base):
  
     id: Mapped[int] = mapped_column(primary_key=True)
     source: Mapped[str] = mapped_column(String(50))       # "adzuna" | "jsearch"
-    external_id: Mapped[str] = mapped_column(String(200))  # source's own id, used to de-dupe
+    external_id: Mapped[str] = mapped_column(String(1000))  # source's own id, used to de-dupe
     title: Mapped[str] = mapped_column(String(300))
     company: Mapped[str] = mapped_column(String(200))
     location: Mapped[str] = mapped_column(String(200))

@@ -21,16 +21,16 @@ def job_finder_node(state: JobFinderState) -> JobFinderState:
     top_jobs = rank_jobs(state["profile_text"], state["skills"], jobs, top_n=10)
 
     db = SessionLocal()
-
-    for job in top_jobs:
-        injection_check = check_prompt_injection(job['description'])
-        if not injection_check["passed"]:
-            continue
-        job_id = save_job(db, job)
-        job["id"] = job_id
-        save_application(db, job_id=job_id, resume_id=state["resume_id"], match_score=job["match_score"])
-
-    db.close()
+    try:
+        for job in top_jobs:
+            injection_check = check_prompt_injection(job['description'])
+            if not injection_check["passed"]:
+                continue
+            job_id = save_job(db, job)
+            job["id"] = job_id
+            save_application(db, job_id=job_id, resume_id=state["resume_id"], match_score=job["match_score"])
+    finally:
+        db.close()
     
     state["matched_jobs"] = top_jobs
     return state

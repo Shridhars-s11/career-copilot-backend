@@ -5,7 +5,10 @@ from sqlalchemy.orm import sessionmaker
 
 load_dotenv()
 
-engine = create_engine(os.environ["DATABASE_URL"])
+engine = create_engine(os.environ["DATABASE_URL"],
+    pool_pre_ping=True,
+    pool_recycle=300,
+    )
 SessionLocal = sessionmaker(bind=engine)
 
 def get_db():
