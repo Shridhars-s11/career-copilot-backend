@@ -10,6 +10,7 @@ from app.db.models import ApplicationStatus
 from app.db.session import SessionLocal
 
 
+
 class OrchestratorState(BaseModel):
     profile_text: str = ""
     skills: list = []
@@ -24,7 +25,8 @@ class OrchestratorState(BaseModel):
     best_job_title: str = ""
     best_job_company: str = ""
 
-
+class NoJobsFound(Exception):
+    pass
 
 def orchestrator_node(state: OrchestratorState) -> OrchestratorState:
     job_finder_input = {
@@ -37,6 +39,9 @@ def orchestrator_node(state: OrchestratorState) -> OrchestratorState:
     job_finder_result = job_finder_app.invoke(job_finder_input)
     state.matched_jobs = job_finder_result['matched_jobs']
 
+    if not state.matched_jobs:
+        raise NoJobsFound("No jobs matched this search")
+    
     best_job = max(state.matched_jobs, key=lambda x: x["match_score"])
     state.best_job_id = best_job['id']
     state.best_job_url = best_job['url']

@@ -9,7 +9,7 @@ from pathlib import Path
 from app.tools.resume_parser import extract_raw_text, build_structured_profile
 from app.db.crud import save_resume,save_interview_session,get_resume_by_id, get_all_resumes
 from app.db.session import get_db
-from app.agents.orchestrator_agent import app as orchestrator_app, OrchestratorState
+from app.agents.orchestrator_agent import app as orchestrator_app, OrchestratorState , NoJobsFound
 from app.agents.interview_coach_agent import app as interview_coach_app, InterviewCoachState,generate_interview_question, evaluate_interview_answer
 from app.agents.resume_tailor_agent import tailor_resume_for_job
 from app.agents.performance_analyst_agent import build_score_trends
@@ -64,13 +64,18 @@ def run_job_search(request: OrchestratorRequest):
     thread_id = str(uuid.uuid4())
     config = {"configurable": {"thread_id": thread_id}}
 
-    result = orchestrator_app.invoke(OrchestratorState(
-        profile_text=request.profile_text,
-        skills=request.skills,
-        query=request.query,
-        resume_id=request.resume_id,
-    ), config=config)
-
+    try:
+        result = orchestrator_app.invoke(OrchestratorState(
+            profile_text=request.profile_text,
+            skills=request.skills,
+            query=request.query,
+            resume_id=request.resume_id,
+        ), config=config)
+    except NoJobsFound:
+        raise HTTPException(
+        status_code=404,
+        detail="No matching jobs found. Try a broader query or location.",
+    )
     interrupt_data = result["__interrupt__"][0].value
     return {
         "thread_id": thread_id,

@@ -41,7 +41,7 @@ def fetch_adzuna_jobs(query: str, results_per_page: int = 10) -> list[dict]:
         },
     )
     data = response.json()                     # turn the response into a Python dict -- which method did we use in test_apis.py?
-    raw_jobs = data['results']                  # which key in `data` holds the actual list of job results? (check the JSON you saw earlier)
+    raw_jobs = data.get("results", [])                # which key in `data` holds the actual list of job results? (check the JSON you saw earlier)
     return [normalize_adzuna_job(job) for job in raw_jobs]
 
 
@@ -49,7 +49,7 @@ def fetch_jsearch_jobs(query: str) -> list[dict]:
     """Searches JSearch for jobs matching `query`, returns a list of normalized job dicts."""
     response = httpx.get(
         "https://jsearch.p.rapidapi.com/search",
-        params={"query": query, "num_pages": "1"},
+        params={"query": query, "num_pages": "1","country": "in"},
         headers={
             "X-RapidAPI-Key": os.environ["RAPIDAPI_KEY"],     # from env
             "X-RapidAPI-Host": os.environ["JSEARCH_HOST"],    # from env
@@ -57,13 +57,20 @@ def fetch_jsearch_jobs(query: str) -> list[dict]:
         timeout=30,
     )
     data = response.json()
-    raw_jobs = data['data']               # careful -- JSearch's top-level key for the job list is different from Adzuna's. Check the JSON you pasted earlier.
+    print("JSearch status:", response.status_code)
+    raw_jobs = data.get("data", [])
+    if not raw_jobs:
+        print("JSearch returned no jobs:", str(data)[:300])
     return [normalize_jsearch_job(job) for job in raw_jobs]
 
 
+def safe_fetch(fn, query):
+    try:
+        return fn(query)
+    except Exception as e:
+        print(f"{fn.__name__} failed: {type(e).__name__}")
+        return []
+
 def fetch_all_jobs(query: str) -> list[dict]:
     """Combines Adzuna + JSearch results into one job pool."""
-    # adzuna_job_list = fetch_adzuna_jobs(query)
-    # jsearch_job_list = fetch_jsearch_jobs(query)
-    combined_jobs = fetch_adzuna_jobs(query) + fetch_jsearch_jobs(query)
-    return combined_jobs
+    return safe_fetch(fetch_adzuna_jobs, query) + safe_fetch(fetch_jsearch_jobs, query)
