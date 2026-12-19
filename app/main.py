@@ -1,20 +1,34 @@
 import uuid
 import json
 import shutil
-from fastapi import FastAPI, Depends ,UploadFile, File ,HTTPException
+from fastapi import FastAPI, Depends ,UploadFile, File ,HTTPException,Depends
 from sqlalchemy.orm import Session
-from pydantic import BaseModel
+from pydantic import BaseModel,Field
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 from app.tools.resume_parser import extract_raw_text, build_structured_profile
-from app.db.crud import save_resume,save_interview_session,get_resume_by_id, get_all_resumes
+from app.db.crud import save_resume,save_interview_session,get_resume_by_id, get_all_resumes,get_master_resume_by_text
 from app.db.session import get_db
 from app.agents.orchestrator_agent import app as orchestrator_app, OrchestratorState , NoJobsFound
 from app.agents.interview_coach_agent import app as interview_coach_app, InterviewCoachState,generate_interview_question, evaluate_interview_answer
 from app.agents.resume_tailor_agent import tailor_resume_for_job
 from app.agents.performance_analyst_agent import build_score_trends
 from app.guardrails.policies import check_resume_honesty
+from app.guardrails.rate_limit import rate_limit
+from app.guardrails.uploads import save_upload_safely
 from langgraph.types import Command
+from typing import Literal
+import logging
+from app.tools.budget import SearchBudgetExhausted
+logging.basicConfig(level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+search_per_minute = rate_limit(5, 60, "searches")
+search_per_day = rate_limit(15, 24 * 3600, "searches")
+ai_per_minute = rate_limit(10, 60)
+ai_per_day = rate_limit(100, 24 * 3600)
+
 
 api = FastAPI(title="Career Copilot")
 
@@ -28,15 +42,17 @@ api.add_middleware(
 
 
 class OrchestratorRequest(BaseModel):
-    profile_text: str
-    skills: list[str]
-    query: str
+    profile_text: str = Field(max_length=5000)
+    skills: list[str] = Field(max_length=60)
+    query: str = Field(min_length=2, max_length=120)
     resume_id: int
+    location: str = Field(default="", max_length=80)
+    experience_level: Literal["any", "fresher", "experienced"] = "any"
 
 
 class InterviewRequest(BaseModel):
     job_id: int
-    user_answer: str
+    user_answer: str = Field(max_length=4000)
 
 
 @api.post("/interview/practice")
@@ -58,7 +74,7 @@ def practice_interview(request: InterviewRequest):
         "communication_score":result['communication_score'],
     }
 
-@api.post("/run-job-search")
+@api.post("/run-job-search",dependencies=[Depends(search_per_minute), Depends(search_per_day)])
 def run_job_search(request: OrchestratorRequest):
     """Runs the pipeline up to the approval pause point. Returns a thread_id to resume later."""
     thread_id = str(uuid.uuid4())
@@ -70,11 +86,13 @@ def run_job_search(request: OrchestratorRequest):
             skills=request.skills,
             query=request.query,
             resume_id=request.resume_id,
+            location=request.location,
+            experience_level=request.experience_level,
         ), config=config)
     except NoJobsFound:
         raise HTTPException(
-        status_code=404,
-        detail="No matching jobs found. Try a broader query or location.",
+        status_code=429,
+        detail="Live job search is paused: this demo's free API limits are used up for the month. Please try again later.",
     )
     interrupt_data = result["__interrupt__"][0].value
     return {
@@ -88,8 +106,8 @@ def run_job_search(request: OrchestratorRequest):
 
 
 class ApprovalRequest(BaseModel):
-    thread_id: str
-    decision: str  # "approve" or "reject"
+    thread_id: str = Field(max_length=100)
+    decision: Literal["approve", "reject"]
 
 
 @api.post("/application/approve")
@@ -119,8 +137,8 @@ def get_interview_question(request: QuestionRequest, db: Session = Depends(get_d
 
 class AnswerRequest(BaseModel):
     job_id: int
-    question: str
-    user_answer: str
+    question: str = Field(max_length=1000)
+    user_answer: str= Field(max_length=4000)
 
 
 @api.post("/interview/answer")
@@ -137,17 +155,27 @@ def submit_interview_answer(request: AnswerRequest, db: Session = Depends(get_db
 UPLOAD_DIR = Path("data/resumes")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-
-@api.post("/resume/upload")
+MIN_RESUME_CHARS = 250
+@api.post("/resume/upload", dependencies=[Depends(ai_per_minute), Depends(ai_per_day)])
 def upload_resume(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    """Saves an uploaded resume, extracts + structures it, stores as a new master resume."""
-    dest = UPLOAD_DIR / file.filename
-    with open(dest, "wb") as f:
-        shutil.copyfileobj(file.file, f)
+    dest = save_upload_safely(file, UPLOAD_DIR)
+    try:
+        raw_text = extract_raw_text(str(dest))
+    finally:
+        dest.unlink(missing_ok=True)
 
-    raw_text = extract_raw_text(str(dest))
+    if len(raw_text.strip()) < MIN_RESUME_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail="We couldn't read text from this file. If it's a scanned PDF, "
+                   "please upload a text-based PDF or a DOCX.",
+        )
+
+    existing = get_master_resume_by_text(db, raw_text)
+    if existing:
+        return {"resume_id": existing.id, "profile": json.loads(existing.profile_summary)}
+
     profile_json = build_structured_profile(raw_text)
-
     resume_id = save_resume(
         db, raw_text=raw_text, profile_summary=profile_json,
         version_label="master", is_master=True,

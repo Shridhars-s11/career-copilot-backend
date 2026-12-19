@@ -1,7 +1,13 @@
+from datetime import datetime, timezone
+
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from app.tools.embeddings import embed_text
-from app.db.models import Resume, Job, Application, ApplicationStatus,InterviewSession, PerformanceScore
-from sqlalchemy import select
+from app.db.models import (
+    Resume, Job, Application, ApplicationStatus, InterviewSession, PerformanceScore,
+    SearchCache, ApiUsage,
+)
+from sqlalchemy import select, update
 
 
 def save_resume(db: Session, raw_text: str, profile_summary: str, version_label: str = "master", is_master: bool = True) -> int:
@@ -18,8 +24,26 @@ def save_resume(db: Session, raw_text: str, profile_summary: str, version_label:
     return resume.id
 
 
+def get_job_by_source_id(db: Session, source: str, external_id: str) -> Job | None:
+    """Returns the job a source already gave us under this id, or None. Oldest row wins."""
+    statement = (
+        select(Job)
+        .where(Job.source == source, Job.external_id == external_id)
+        .order_by(Job.id)
+    )
+    return db.scalars(statement).first()
+
+
 def save_job(db: Session, job: dict) -> int:
-    """Creates a new Job row from a normalized job dict, returns its id."""
+    """Returns the id of the Job row for this normalized job dict.
+
+    If this source has already given us this job, the existing row's id is returned and nothing
+    is added (so repeated searches don't pile up duplicates). Otherwise a new row is created.
+    """
+    existing = get_job_by_source_id(db, job['source'], job['external_id'])
+    if existing:
+        return existing.id
+
     job_embeds = embed_text(job['description'])
 
     new_job = Job(
@@ -38,20 +62,33 @@ def save_job(db: Session, job: dict) -> int:
     return new_job.id
 
 
-def save_application(db: Session, job_id: int, resume_id: int, match_score: float = None) -> int:
-    """Creates a new Application row linking a job and a resume, returns its id."""
-    new_application = Application(
-        job_id = job_id,
-        resume_id = resume_id,
-        match_score=match_score,
-        status = ApplicationStatus.DRAFT
-        )
-    
-    db.add(new_application)
+def save_application(db: Session, job_id: int, resume_id: int, match_score: float | None = None) -> int:
+    """Returns the id of the Application row linking this job and resume.
+
+    If one already exists, only its match score is refreshed. Its status is left alone, so
+    searching again never resets an application that was already approved or submitted.
+    """
+    statement = select(Application).where(
+        Application.job_id == job_id,
+        Application.resume_id == resume_id,
+    )
+    application = db.scalars(statement).first()
+
+    if application:
+        application.match_score = match_score
+    else:
+        application = Application(
+            job_id = job_id,
+            resume_id = resume_id,
+            match_score=match_score,
+            status = ApplicationStatus.DRAFT
+            )
+        db.add(application)
+
     db.commit()
-    db.refresh(new_application)
-    
-    return new_application.id
+    db.refresh(application)
+
+    return application.id
 
 
 def save_interview_session(db: Session, job_id: int, transcript: str, feedback: str,
@@ -112,9 +149,66 @@ def update_application_status(db: Session, application_id: int, new_status: Appl
     if application:
         application.status = new_status
     db.commit()
-    
+
 
 def get_all_resumes(db: Session) -> list[Resume]:
     """Returns every resume, newest first."""
     statement = select(Resume).order_by(Resume.created_at.desc())
     return db.scalars(statement).all()
+
+
+def get_search_cache(db: Session, cache_key: str) -> SearchCache | None:
+    """Returns the cached search stored under this key, or None."""
+    statement = select(SearchCache).where(SearchCache.cache_key == cache_key)
+    return db.scalars(statement).first()
+
+
+def save_search_cache(db: Session, cache_key: str, jobs: list[dict]) -> None:
+    """Stores (or refreshes) the jobs fetched for one search and restarts its freshness clock."""
+    now = datetime.now(timezone.utc)
+    row = get_search_cache(db, cache_key)
+    if row:
+        row.jobs = jobs
+        row.created_at = now
+    else:
+        db.add(SearchCache(cache_key=cache_key, jobs=jobs, created_at=now))
+    try:
+        db.commit()
+    except IntegrityError:
+        # Another request stored the same search at the same moment; its copy is just as good.
+        db.rollback()
+
+
+def get_api_usage(db: Session, source: str, month: str) -> int:
+    """Returns how many calls this source has been sent in the given month ("2026-12")."""
+    statement = select(ApiUsage).where(ApiUsage.source == source, ApiUsage.month == month)
+    row = db.scalars(statement).first()
+    return row.calls if row else 0
+
+
+def record_api_call(db: Session, source: str, month: str) -> None:
+    """Adds one to this month's call count for a source, creating the row on first use."""
+    increment = (
+        update(ApiUsage)
+        .where(ApiUsage.source == source, ApiUsage.month == month)
+        .values(calls=ApiUsage.calls + 1)
+    )
+    if db.execute(increment).rowcount == 0:
+        try:
+            db.add(ApiUsage(source=source, month=month, calls=1))
+            db.flush()
+        except IntegrityError:
+            # Another request created the row first, so count ours on top of it.
+            db.rollback()
+            db.execute(increment)
+    db.commit()
+
+
+def get_master_resume_by_text(db: Session, raw_text: str):
+    """Returns the existing master resume with exactly this text, or None."""
+    return (
+        db.query(Resume)
+        .filter(Resume.raw_text == raw_text, Resume.is_master == True)  # noqa: E712
+        .order_by(Resume.id)
+        .first()
+    )

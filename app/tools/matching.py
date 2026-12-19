@@ -7,6 +7,10 @@ from app.tools.embeddings import embed_text
 SEMANTIC_WEIGHT = 0.7
 KEYWORD_WEIGHT = 0.3
 
+# Score lost by jobs whose description was cut off by the source. Their requirements can't be
+# checked and their match is judged on partial text, so they rank below comparable full postings.
+INCOMPLETE_DESCRIPTION_PENALTY = 0.15
+
 
 def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     """Returns a score from -1 to 1 -- higher means more similar in meaning."""
@@ -49,7 +53,10 @@ def rank_jobs(
         keyword = keyword_score(description, skills)
         job["semantic_score"] = semantic
         job["keyword_score"] = keyword
-        job["match_score"] = SEMANTIC_WEIGHT * semantic + KEYWORD_WEIGHT * keyword
+        score = SEMANTIC_WEIGHT * semantic + KEYWORD_WEIGHT * keyword
+        if not job.get("description_complete", True):
+            score -= INCOMPLETE_DESCRIPTION_PENALTY
+        job["match_score"] = score
 
     candidates = [job for job in jobs if job["keyword_score"] > 0] if skills else jobs
     candidates.sort(key=lambda job: job["match_score"], reverse=True)

@@ -24,6 +24,8 @@ class OrchestratorState(BaseModel):
     best_job_url: str = ""
     best_job_title: str = ""
     best_job_company: str = ""
+    location: str = ""
+    experience_level: str = "any"
 
 class NoJobsFound(Exception):
     pass
@@ -35,6 +37,8 @@ def orchestrator_node(state: OrchestratorState) -> OrchestratorState:
         "query": state.query,
         "resume_id": state.resume_id,
         "matched_jobs": [],
+        "location": state.location,
+        "experience_level": state.experience_level,
     }
     job_finder_result = job_finder_app.invoke(job_finder_input)
     state.matched_jobs = job_finder_result['matched_jobs']
