@@ -1,13 +1,12 @@
 """Job source clients: fetch jobs from Adzuna and JSearch and normalize them to one shape."""
 
-import base64
-import binascii
-import logging
-import os
-from typing import Any, Callable
+import binascii,logging,time,os,httpx,base64
 
-import httpx
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable
 from dotenv import load_dotenv
+
+from app.tools.free_sources import fetch_greenhouse_jobs, fetch_himalayas_jobs, fetch_lever_jobs
 
 load_dotenv()
 
@@ -180,25 +179,40 @@ def fetch_jsearch_jobs(query: str, location: str = "") -> list[Job]:
 
 def safe_fetch(fetch: Callable[[str, str], list[Job]], query: str, location: str) -> list[Job]:
     """Runs one job source; a failure is logged (type only, never keys) and yields no jobs."""
+    start = time.perf_counter()
     try:
         return fetch(query, location)
     except ConfigError as e:
         logger.warning("%s skipped: %s", fetch.__name__, e)
     except Exception as e:
         logger.warning("%s failed: %s", fetch.__name__, type(e).__name__)
+    finally:
+        logger.info("%s took %.1fs", fetch.__name__, time.perf_counter() - start)
     return []
 
-
-SOURCE_FETCHERS = {"adzuna": fetch_adzuna_jobs, "jsearch": fetch_jsearch_jobs}
+SOURCE_FETCHERS = {
+    "adzuna": fetch_adzuna_jobs,
+    "jsearch": fetch_jsearch_jobs,
+    "greenhouse": fetch_greenhouse_jobs,
+    "lever": fetch_lever_jobs,
+    "himalayas": fetch_himalayas_jobs,
+}
 
 
 def fetch_all_jobs(query: str, location: str = "", sources: list[str] | None = None) -> list[Job]:
-    """Combines results from the given sources (all of them by default) into one job pool."""
+    """Combines results from the given sources (all of them by default) into one job pool.
+
+    The sources are asked at the same time, so the wait is about that of the slowest one rather
+    than all of them added together. Results keep the SOURCE_FETCHERS order.
+    """
+    chosen = [(n, f) for n, f in SOURCE_FETCHERS.items() if sources is None or n in sources]
+    if not chosen:
+        return []
+    with ThreadPoolExecutor(max_workers=len(chosen)) as pool:
+        results = list(pool.map(lambda item: safe_fetch(item[1], query, location), chosen))
+
     jobs: list[Job] = []
-    for name, fetch in SOURCE_FETCHERS.items():
-        if sources is not None and name not in sources:
-            continue
-        found = safe_fetch(fetch, query, location)
+    for (name, _), found in zip(chosen, results):
         logger.info("Fetched %d jobs from %s", len(found), name)
         jobs.extend(found)
     return jobs

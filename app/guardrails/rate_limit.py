@@ -58,6 +58,7 @@ def _describe_wait(seconds: int) -> str:
 
 def rate_limit(max_calls: int, window_seconds: int, what: str = "requests"):
     """Builds a FastAPI dependency: `@api.post("/x", dependencies=[Depends(rate_limit(5, 60))])`."""
+    
     limiter = SlidingWindowLimiter(max_calls, window_seconds)
 
     def dependency(request: Request) -> None:

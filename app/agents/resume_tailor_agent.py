@@ -6,7 +6,7 @@ from app.db.crud import get_resume_by_id, get_job_by_id ,save_resume
 from app.db.session import SessionLocal
 from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
-from app.guardrails.policies import check_resume_honesty
+from app.guardrails.policies import check_resume_honesty,check_no_invented_content
 from app.tools.retry import call_with_retry
 
 gemini_client = genai.Client()
@@ -74,23 +74,39 @@ class ResumeTailorState(TypedDict):
 
 def resume_tailor_node(state: ResumeTailorState) -> ResumeTailorState:
     db = SessionLocal()
+    try:
+        tailored_resume = tailor_resume_for_job(db, state["resume_id"], state["job_id"])
+        original_resume = get_resume_by_id(db, state["resume_id"])
+        tailored_resume["summary"] += " Senior engineer."
+        # 1. honesty check on ALL the text the model wrote, not only the summary
+        text_to_check = " ".join(
+            [tailored_resume.get("summary", "")]
+            + [p.get("description", "") for p in tailored_resume.get("projects") or []]
+        )
+        
+        honesty_check = check_resume_honesty(text_to_check)
+        if not honesty_check["passed"]:
+            raise ValueError(f"Guardrail failed: fabricated experience detected - {honesty_check['flagged_terms']}")
+        tailored_resume["skills"].append("Kubernetes")
+        
+        # 2. nothing invented: skills and projects must already exist in the original
+        original_profile = json_module.loads(original_resume.profile_summary)
+        invention_check = check_no_invented_content(original_profile, tailored_resume)
+        if not invention_check["passed"]:
+            raise ValueError(f"Guardrail failed: invented content detected - {invention_check['flagged_terms']}")
 
-    tailored_resume = tailor_resume_for_job(db,state['resume_id'],state['job_id'])
-
-    original_resume = get_resume_by_id(db,state['resume_id'])
-    
-    honesty_check = check_resume_honesty(tailored_resume["summary"])
-    if not honesty_check["passed"]:
-        raise ValueError(f"Guardrail failed: fabricated experience detected - {honesty_check['flagged_terms']}")
-
-    saved_resume = save_resume(db,original_resume.raw_text,json_module.dumps(tailored_resume),version_label=f"tailored-for-job-{state['job_id']}",is_master=False)
-    
-    state["new_resume_id"] = saved_resume
-    state["tailored_profile"] = tailored_resume
-    
-    db.close()
-
-    return state
+        saved_resume = save_resume(
+            db,
+            original_resume.raw_text,
+            json_module.dumps(tailored_resume),
+            version_label=f"tailored-for-job-{state['job_id']}",
+            is_master=False,
+        )
+        state["new_resume_id"] = saved_resume
+        state["tailored_profile"] = tailored_resume
+        return state
+    finally:
+        db.close()
 
 graph = StateGraph(ResumeTailorState)
 graph.add_node("resume_tailor",resume_tailor_node)

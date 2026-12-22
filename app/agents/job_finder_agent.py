@@ -1,4 +1,5 @@
 import logging
+import time
 from typing import TypedDict
 
 from langgraph.graph import StateGraph, END, START
@@ -8,7 +9,8 @@ from app.tools.filters import filter_jobs
 from app.tools.matching import rank_jobs
 from app.tools.budget import SearchBudgetExhausted, available_sources, record_calls
 from app.tools.search_cache import get_cached_jobs, cache_jobs
-from app.db.crud import save_job, save_application
+from app.tools.query_terms import clean_query
+from app.db.batch import save_matches
 from app.db.session import SessionLocal
 from app.guardrails.policies import check_prompt_injection
 
@@ -50,20 +52,23 @@ def load_job_pool(query: str, location: str) -> list[dict]:
 
 
 def job_finder_node(state: JobFinderState) -> JobFinderState:
-    jobs = load_job_pool(state["query"], state.get("location", ""))
+    t0 = time.perf_counter()
+    query = clean_query(state["query"])
+    jobs = load_job_pool(query, state.get("location", ""))
+    t1 = time.perf_counter() 
 
     # Cheap checks first: dropping jobs before ranking saves embedding work on jobs we'd discard anyway.
     jobs = filter_jobs(jobs, state.get("experience_level", "any"))
     jobs = [job for job in jobs if check_prompt_injection(job["description"])["passed"]]
 
     top_jobs = rank_jobs(state["profile_text"], state["skills"], jobs, top_n=10)
+    t2 = time.perf_counter()
 
     with SessionLocal() as db:
-        for job in top_jobs:
-            job["id"] = save_job(db, job)
-            save_application(
-                db, job_id=job["id"], resume_id=state["resume_id"], match_score=job["match_score"]
-            )
+        save_matches(db, top_jobs, state["resume_id"])
+
+    t3 = time.perf_counter()
+    logger.info("Timing: fetch %.1fs, rank %.1fs, save %.1fs", t1 - t0, t2 - t1, t3 - t2)
 
     state["matched_jobs"] = top_jobs
     return state

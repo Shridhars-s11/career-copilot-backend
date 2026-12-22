@@ -1,28 +1,35 @@
 import uuid
 import json
 import shutil
+import logging
 from fastapi import FastAPI, Depends ,UploadFile, File ,HTTPException,Depends
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from pydantic import BaseModel,Field
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
+from app.tools.budget import SearchBudgetExhausted
 from app.tools.resume_parser import extract_raw_text, build_structured_profile
-from app.db.crud import save_resume,save_interview_session,get_resume_by_id, get_all_resumes,get_master_resume_by_text
+from app.db.models import User
+from app.db.crud import save_resume,save_interview_session,get_resume_by_id, get_all_resumes,get_master_resume_by_text,get_or_create_user
 from app.db.session import get_db
 from app.agents.orchestrator_agent import app as orchestrator_app, OrchestratorState , NoJobsFound
 from app.agents.interview_coach_agent import app as interview_coach_app, InterviewCoachState,generate_interview_question, evaluate_interview_answer
 from app.agents.resume_tailor_agent import tailor_resume_for_job
 from app.agents.performance_analyst_agent import build_score_trends
-from app.guardrails.policies import check_resume_honesty
+from app.guardrails.policies import check_resume_honesty,check_no_invented_content
 from app.guardrails.rate_limit import rate_limit
 from app.guardrails.uploads import save_upload_safely
+from app.auth.security import verify_google_credential, create_access_token, decode_access_token
 from langgraph.types import Command
 from typing import Literal
-import logging
-from app.tools.budget import SearchBudgetExhausted
+
+
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
+bearer_scheme = HTTPBearer(auto_error=False)
+login_per_minute = rate_limit(10, 60, "sign-in attempts")
 
 search_per_minute = rate_limit(5, 60, "searches")
 search_per_day = rate_limit(15, 24 * 3600, "searches")
@@ -41,6 +48,35 @@ api.add_middleware(
 )
 
 
+def get_current_user(
+    creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User:
+    if creds is None:
+        raise HTTPException(status_code=401, detail="Please sign in.", headers={"WWW-Authenticate": "Bearer"})
+    user = db.get(User, decode_access_token(creds.credentials))
+    if user is None:
+        raise HTTPException(status_code=401, detail="Please sign in again.", headers={"WWW-Authenticate": "Bearer"})
+    return user
+
+
+class GoogleLoginRequest(BaseModel):
+    credential: str = Field(min_length=20, max_length=4000)
+
+
+@api.post("/auth/google", dependencies=[Depends(login_per_minute)])
+def login_with_google(request: GoogleLoginRequest, db: Session = Depends(get_db)):
+    profile = verify_google_credential(request.credential)
+    user = get_or_create_user(db, profile["sub"], profile["email"], profile["name"])
+    return {"access_token": create_access_token(user.id), "token_type": "bearer",
+            "user": {"email": user.email, "name": user.name}}
+
+
+@api.get("/auth/me")
+def who_am_i(user: User = Depends(get_current_user)):
+    return {"email": user.email, "name": user.name}
+
+
 class OrchestratorRequest(BaseModel):
     profile_text: str = Field(max_length=5000)
     skills: list[str] = Field(max_length=60)
@@ -50,29 +86,36 @@ class OrchestratorRequest(BaseModel):
     experience_level: Literal["any", "fresher", "experienced"] = "any"
 
 
-class InterviewRequest(BaseModel):
-    job_id: int
-    user_answer: str = Field(max_length=4000)
+UPLOAD_DIR = Path("data/resumes")
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+MIN_RESUME_CHARS = 250
 
+@api.post("/resume/upload", dependencies=[Depends(ai_per_minute), Depends(ai_per_day)])
+def upload_resume(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    dest = save_upload_safely(file, UPLOAD_DIR)
+    try:
+        raw_text = extract_raw_text(str(dest))
+    finally:
+        dest.unlink(missing_ok=True)
 
-@api.post("/interview/practice")
-def practice_interview(request: InterviewRequest):
-    """Generates a question for this job and evaluates the given answer."""
-    result = interview_coach_app.invoke(InterviewCoachState(
-        job_id =request.job_id,
-        user_answer=request.user_answer,
-        question="",
-        feedback="",
-        technical_score=0,
-        communication_score=0,
-        session_id=None,
-    ))
-    return {
-        "question":result['question'],
-        "feedback":result['feedback'],
-        "technical_score":result['technical_score'],
-        "communication_score":result['communication_score'],
-    }
+    if len(raw_text.strip()) < MIN_RESUME_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail="We couldn't read text from this file. If it's a scanned PDF, "
+                   "please upload a text-based PDF or a DOCX.",
+        )
+
+    existing = get_master_resume_by_text(db, raw_text)
+    if existing:
+        return {"resume_id": existing.id, "profile": json.loads(existing.profile_summary)}
+
+    profile_json = build_structured_profile(raw_text)
+    resume_id = save_resume(
+        db, raw_text=raw_text, profile_summary=profile_json,
+        version_label="master", is_master=True,
+    )
+    return {"resume_id": resume_id, "profile": json.loads(profile_json)}
+
 
 @api.post("/run-job-search",dependencies=[Depends(search_per_minute), Depends(search_per_day)])
 def run_job_search(request: OrchestratorRequest):
@@ -105,6 +148,38 @@ def run_job_search(request: OrchestratorRequest):
     }
 
 
+class TailorRequest(BaseModel):
+    resume_id: int
+    job_id: int
+
+
+@api.post("/resume/tailor", dependencies=[Depends(ai_per_minute), Depends(ai_per_day)])
+def tailor_resume(request: TailorRequest, db: Session = Depends(get_db)):
+    tailored = tailor_resume_for_job(db, request.resume_id, request.job_id)
+    
+    original = get_resume_by_id(db, request.resume_id)
+
+    # 1. honesty check on ALL the text the model wrote
+    text_to_check = " ".join(
+        [tailored.get("summary", "")]
+        + [p.get("description", "") for p in tailored.get("projects") or []]
+    )
+    honesty_check = check_resume_honesty(text_to_check)
+    if not honesty_check["passed"]:
+        raise HTTPException(status_code=422, detail=f"Fabrication detected: {honesty_check['flagged_terms']}")
+
+    # 2. nothing invented: skills and projects must already exist in the original
+    invention_check = check_no_invented_content(json.loads(original.profile_summary), tailored)
+    if not invention_check["passed"]:
+        raise HTTPException(status_code=422, detail=f"Invented content detected: {invention_check['flagged_terms']}")
+
+    new_id = save_resume(
+        db, original.raw_text, json.dumps(tailored),
+        version_label=f"tailored-for-job-{request.job_id}", is_master=False,
+    )
+    return {"new_resume_id": new_id, "tailored_profile": tailored}
+
+
 class ApprovalRequest(BaseModel):
     thread_id: str = Field(max_length=100)
     decision: Literal["approve", "reject"]
@@ -122,6 +197,30 @@ def approve_application(request: ApprovalRequest):
         "thread_id":request.thread_id,
         "decision_made":request.decision,
         "workflow_finished":result.get("__interrupt__") is None,
+    }
+
+class InterviewRequest(BaseModel):
+    job_id: int
+    user_answer: str = Field(max_length=4000)
+
+
+@api.post("/interview/practice")
+def practice_interview(request: InterviewRequest):
+    """Generates a question for this job and evaluates the given answer."""
+    result = interview_coach_app.invoke(InterviewCoachState(
+        job_id =request.job_id,
+        user_answer=request.user_answer,
+        question="",
+        feedback="",
+        technical_score=0,
+        communication_score=0,
+        session_id=None,
+    ))
+    return {
+        "question":result['question'],
+        "feedback":result['feedback'],
+        "technical_score":result['technical_score'],
+        "communication_score":result['communication_score'],
     }
 
 
@@ -152,59 +251,11 @@ def submit_interview_answer(request: AnswerRequest, db: Session = Depends(get_db
     result["session_id"] = session_id
     return result
 
-UPLOAD_DIR = Path("data/resumes")
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-
-MIN_RESUME_CHARS = 250
-@api.post("/resume/upload", dependencies=[Depends(ai_per_minute), Depends(ai_per_day)])
-def upload_resume(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    dest = save_upload_safely(file, UPLOAD_DIR)
-    try:
-        raw_text = extract_raw_text(str(dest))
-    finally:
-        dest.unlink(missing_ok=True)
-
-    if len(raw_text.strip()) < MIN_RESUME_CHARS:
-        raise HTTPException(
-            status_code=400,
-            detail="We couldn't read text from this file. If it's a scanned PDF, "
-                   "please upload a text-based PDF or a DOCX.",
-        )
-
-    existing = get_master_resume_by_text(db, raw_text)
-    if existing:
-        return {"resume_id": existing.id, "profile": json.loads(existing.profile_summary)}
-
-    profile_json = build_structured_profile(raw_text)
-    resume_id = save_resume(
-        db, raw_text=raw_text, profile_summary=profile_json,
-        version_label="master", is_master=True,
-    )
-    return {"resume_id": resume_id, "profile": json.loads(profile_json)}
-
-
-class TailorRequest(BaseModel):
-    resume_id: int
-    job_id: int
-
-
-@api.post("/resume/tailor")
-def tailor_resume(request: TailorRequest, db: Session = Depends(get_db)):
-    tailored = tailor_resume_for_job(db, request.resume_id, request.job_id)
-    honesty_check = check_resume_honesty(tailored["summary"])
-    if not honesty_check["passed"]:
-        raise HTTPException(status_code=422, detail=f"Fabrication detected: {honesty_check['flagged_terms']}")
-
-    original = get_resume_by_id(db, request.resume_id)
-    new_id = save_resume(
-        db, original.raw_text, json.dumps(tailored),
-        version_label=f"tailored-for-job-{request.job_id}", is_master=False,
-    )
-    return {"new_resume_id": new_id, "tailored_profile": tailored}
 
 @api.get("/performance/trends")
 def get_progress_trends(db: Session = Depends(get_db)):
     return build_score_trends(db)
+
 
 @api.get("/resumes")
 def list_resumes(db: Session = Depends(get_db)):

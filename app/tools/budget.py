@@ -19,6 +19,10 @@ MONTHLY_LIMITS = {
 }
 
 
+# Sources with no monthly quota: always available, and not counted.
+FREE_SOURCES = ("greenhouse", "lever", "himalayas")
+
+
 class SearchBudgetExhausted(Exception):
     """Every job source has used up its monthly budget."""
 
@@ -28,7 +32,7 @@ def current_month() -> str:
 
 
 def available_sources(db: Session) -> list[str]:
-    """Returns the sources that still have calls left this month."""
+    """Returns the sources that can be used now: paid ones with calls left, plus all free ones."""
     month = current_month()
     available = []
     for source, limit in MONTHLY_LIMITS.items():
@@ -37,11 +41,12 @@ def available_sources(db: Session) -> list[str]:
             available.append(source)
         else:
             logger.warning("%s budget used up for %s (%d of %d)", source, month, used, limit)
-    return available
+    return available + list(FREE_SOURCES)
 
 
 def record_calls(db: Session, sources: list[str]) -> None:
     """Counts one call against each of these sources for this month."""
     month = current_month()
     for source in sources:
-        record_api_call(db, source, month)
+        if source in MONTHLY_LIMITS:  # free sources have no quota to count
+            record_api_call(db, source, month)

@@ -5,9 +5,28 @@ from sqlalchemy.exc import IntegrityError
 from app.tools.embeddings import embed_text
 from app.db.models import (
     Resume, Job, Application, ApplicationStatus, InterviewSession, PerformanceScore,
-    SearchCache, ApiUsage,
+    SearchCache, ApiUsage, User
 )
 from sqlalchemy import select, update
+
+
+def get_or_create_user(db: Session, google_sub: str, email: str, name: str = "") -> User:
+    user = db.query(User).filter(User.google_sub == google_sub).first()
+    if user is None:
+        user = User(google_sub=google_sub, email=email, name=name)
+        db.add(user)
+        try:
+            db.commit()
+        except IntegrityError:  # two sign-ins at the same moment
+            db.rollback()
+            return db.query(User).filter(User.google_sub == google_sub).one()
+        db.refresh(user)
+        return user
+    if user.email != email or user.name != name:
+        user.email, user.name = email, name
+        db.commit()
+        db.refresh(user)
+    return user
 
 
 def save_resume(db: Session, raw_text: str, profile_summary: str, version_label: str = "master", is_master: bool = True) -> int:

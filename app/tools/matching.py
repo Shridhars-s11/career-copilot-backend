@@ -1,8 +1,11 @@
 """Ranks fetched jobs against a candidate profile using semantic + keyword matching."""
 
+import re
+
 import numpy as np
 
 from app.tools.embeddings import embed_text
+from app.tools.query_terms import canonicalize
 
 SEMANTIC_WEIGHT = 0.7
 KEYWORD_WEIGHT = 0.3
@@ -27,12 +30,22 @@ def normalize_skills(skills: list[str]) -> list[str]:
     return [part.strip() for item in skills for part in item.split(",") if part.strip()]
 
 
+def _skill_pattern(skill: str) -> re.Pattern:
+    """Matches `skill` only as a whole word, so "Java" doesn't match "JavaScript".
+
+    "+" and "#" count as part of a word, so "C" doesn't match "C++" or "C#". A plural "s" is
+    allowed on longer skills ("LLM" matches "LLMs").
+    """
+    plural = "s?" if len(skill) >= 3 and skill[-1].isalpha() else ""
+    return re.compile(rf"(?<![a-z0-9]){re.escape(skill.lower())}{plural}(?![a-z0-9+#])")
+
+
 def keyword_score(description: str, skills: list[str]) -> float:
-    """Returns the fraction of `skills` that literally appear in `description` (case-insensitive)."""
+    """Returns the fraction of `skills` that appear as whole words in `description`."""
     if not skills:
         return 0.0
-    description_lower = description.lower()
-    matched = sum(1 for skill in skills if skill.lower() in description_lower)
+    text = canonicalize(description)
+    matched = sum(1 for skill in skills if _skill_pattern(canonicalize(skill)).search(text))
     return matched / len(skills)
 
 
