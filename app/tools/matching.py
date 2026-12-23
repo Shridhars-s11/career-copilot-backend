@@ -48,6 +48,8 @@ def keyword_score(description: str, skills: list[str]) -> float:
     matched = sum(1 for skill in skills if _skill_pattern(canonicalize(skill)).search(text))
     return matched / len(skills)
 
+MAX_JOBS_TO_EMBED = 12
+
 
 def rank_jobs(
     profile_text: str, skills: list[str], jobs: list[dict], top_n: int = 10
@@ -58,11 +60,15 @@ def rank_jobs(
     When skills are given, jobs that mention none of them are dropped.
     """
     skills = normalize_skills(skills)
+    if len(jobs) > MAX_JOBS_TO_EMBED:
+        jobs = sorted(jobs, key=lambda j: keyword_score(j["description"], skills), reverse=True)
+        jobs = jobs[:MAX_JOBS_TO_EMBED]
     profile_vector = embed_text(profile_text)
 
     for job in jobs:
         description = job["description"]
-        semantic = cosine_similarity(profile_vector, embed_text(description))
+        job["embedding"] = embed_text(description)
+        semantic = cosine_similarity(profile_vector, job["embedding"])
         keyword = keyword_score(description, skills)
         job["semantic_score"] = semantic
         job["keyword_score"] = keyword

@@ -11,10 +11,7 @@ These are starter examples. Replace them with companies you actually want to app
 GREENHOUSE_BOARDS: dict[str, str] = {
     "groww": "Groww",
     "druva": "Druva",
-    "stripe": "Stripe",
     "gitlab": "GitLab",
-    "airbnb": "Airbnb",
-    "anthropic": "Anthropic",
 }
 
 LEVER_BOARDS: dict[str, str] = {

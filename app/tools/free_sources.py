@@ -25,10 +25,10 @@ LEVER_URL = "https://api.lever.co/v0/postings/{token}"
 HIMALAYAS_URL = "https://himalayas.app/jobs/api/search"
 
 REQUEST_TIMEOUT_SECONDS = 15
-MAX_WORKERS = 8                    # boards read in parallel
+MAX_WORKERS = 2                    # boards read in parallel
 BOARD_CACHE_SECONDS = 30 * 60      # how long a company's jobs are kept in memory
 MAX_DESCRIPTION_CHARS = 8000       # keeps embedding work and memory small
-MAX_JOBS_PER_SOURCE = 30           # what one source hands on to ranking
+MAX_JOBS_PER_SOURCE = 10           # what one source hands on to ranking
 
 Job = dict[str, str | bool]
 TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")

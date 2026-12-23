@@ -40,7 +40,7 @@ def save_matches(db: Session, jobs: list[dict], resume_id: int) -> None:
                 location=job["location"],
                 description=job["description"],
                 url=job["url"],
-                embedding=embed_text(job["description"]),
+                embedding=job["embedding"] if "embedding" in job else embed_text(job["description"]),
             )
     if new_rows:
         db.add_all(new_rows.values())
@@ -73,5 +73,8 @@ def save_matches(db: Session, jobs: list[dict], resume_id: int) -> None:
             )
             db.add(application)
             existing[job["id"]] = application
+
+    for job in jobs:
+        job.pop("embedding", None)  # keep the vectors out of the API response
 
     db.commit()  # one commit for everything
