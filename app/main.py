@@ -14,7 +14,8 @@ from app.db.models import User
 from app.db.crud import save_resume,save_interview_session,get_resume_by_id, get_all_resumes,get_master_resume_by_text,get_or_create_user
 from app.db.session import get_db
 from app.agents.orchestrator_agent import app as orchestrator_app, OrchestratorState , NoJobsFound
-from app.agents.interview_coach_agent import app as interview_coach_app, InterviewCoachState,generate_interview_question, evaluate_interview_answer
+#from app.agents.interview_coach_agent import app as interview_coach_app, InterviewCoachState,generate_interview_question, evaluate_interview_answer
+from app.agents.interview_coach_agent import generate_interview_question
 from app.agents.resume_tailor_agent import tailor_resume_for_job
 from app.agents.performance_analyst_agent import build_score_trends
 from app.guardrails.policies import check_resume_honesty,check_no_invented_content
@@ -60,6 +61,14 @@ def get_current_user(
     return user
 
 
+def get_owned_resume(db: Session, resume_id: int, user: User):
+    """Returns the resume only if it belongs to this user."""
+    resume = get_resume_by_id(db, resume_id)
+    if resume is None or resume.user_id != user.id:
+        raise HTTPException(status_code=404, detail="Resume not found. Please upload your resume again.")
+    return resume
+
+
 class GoogleLoginRequest(BaseModel):
     credential: str = Field(min_length=20, max_length=4000)
 
@@ -91,7 +100,7 @@ UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MIN_RESUME_CHARS = 250
 
 @api.post("/resume/upload", dependencies=[Depends(ai_per_minute), Depends(ai_per_day)])
-def upload_resume(file: UploadFile = File(...), db: Session = Depends(get_db)):
+def upload_resume(file: UploadFile = File(...), db: Session = Depends(get_db),user: User = Depends(get_current_user),):
     dest = save_upload_safely(file, UPLOAD_DIR)
     try:
         raw_text = extract_raw_text(str(dest))
@@ -105,21 +114,25 @@ def upload_resume(file: UploadFile = File(...), db: Session = Depends(get_db)):
                    "please upload a text-based PDF or a DOCX.",
         )
 
-    existing = get_master_resume_by_text(db, raw_text)
+    existing = get_master_resume_by_text(db, raw_text,user.id)
     if existing:
         return {"resume_id": existing.id, "profile": json.loads(existing.profile_summary)}
 
     profile_json = build_structured_profile(raw_text)
     resume_id = save_resume(
         db, raw_text=raw_text, profile_summary=profile_json,
-        version_label="master", is_master=True,
+        version_label="master", is_master=True,user_id=user.id,
     )
     return {"resume_id": resume_id, "profile": json.loads(profile_json)}
 
 
 @api.post("/run-job-search",dependencies=[Depends(search_per_minute), Depends(search_per_day)])
-def run_job_search(request: OrchestratorRequest):
+def run_job_search(request: OrchestratorRequest,
+                db: Session = Depends(get_db),
+                user: User = Depends(get_current_user),
+                    ):
     """Runs the pipeline up to the approval pause point. Returns a thread_id to resume later."""
+    get_owned_resume(db, request.resume_id, user)
     thread_id = str(uuid.uuid4())
     config = {"configurable": {"thread_id": thread_id}}
 
@@ -154,10 +167,11 @@ class TailorRequest(BaseModel):
 
 
 @api.post("/resume/tailor", dependencies=[Depends(ai_per_minute), Depends(ai_per_day)])
-def tailor_resume(request: TailorRequest, db: Session = Depends(get_db)):
+def tailor_resume(request: TailorRequest, 
+                  db: Session = Depends(get_db),
+                  user: User = Depends(get_current_user),):
+    original = get_owned_resume(db, request.resume_id, user)  # check before spending an AI call
     tailored = tailor_resume_for_job(db, request.resume_id, request.job_id)
-    
-    original = get_resume_by_id(db, request.resume_id)
 
     # 1. honesty check on ALL the text the model wrote
     text_to_check = " ".join(
@@ -175,7 +189,7 @@ def tailor_resume(request: TailorRequest, db: Session = Depends(get_db)):
 
     new_id = save_resume(
         db, original.raw_text, json.dumps(tailored),
-        version_label=f"tailored-for-job-{request.job_id}", is_master=False,
+        version_label=f"tailored-for-job-{request.job_id}", is_master=False, user_id=user.id,
     )
     return {"new_resume_id": new_id, "tailored_profile": tailored}
 
@@ -186,10 +200,15 @@ class ApprovalRequest(BaseModel):
 
 
 @api.post("/application/approve")
-def approve_application(request: ApprovalRequest):
+def approve_application(
+    request: ApprovalRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     """Resumes a paused orchestrator run with the given decision."""
     config = {"configurable":{"thread_id":request.thread_id}}
-
+    saved = orchestrator_app.get_state(config).values
+    get_owned_resume(db, saved.get("resume_id"), user)
     result = orchestrator_app.invoke(Command(resume=request.decision),
                                      config = config)
     
@@ -199,36 +218,37 @@ def approve_application(request: ApprovalRequest):
         "workflow_finished":result.get("__interrupt__") is None,
     }
 
-class InterviewRequest(BaseModel):
-    job_id: int
-    user_answer: str = Field(max_length=4000)
+# class InterviewRequest(BaseModel):
+#     job_id: int
+#     user_answer: str = Field(max_length=4000)
 
 
-@api.post("/interview/practice")
-def practice_interview(request: InterviewRequest):
-    """Generates a question for this job and evaluates the given answer."""
-    result = interview_coach_app.invoke(InterviewCoachState(
-        job_id =request.job_id,
-        user_answer=request.user_answer,
-        question="",
-        feedback="",
-        technical_score=0,
-        communication_score=0,
-        session_id=None,
-    ))
-    return {
-        "question":result['question'],
-        "feedback":result['feedback'],
-        "technical_score":result['technical_score'],
-        "communication_score":result['communication_score'],
-    }
+# @api.post("/interview/practice")
+# def practice_interview(request: InterviewRequest):
+#     """Generates a question for this job and evaluates the given answer."""
+#     result = interview_coach_app.invoke(InterviewCoachState(
+#         job_id =request.job_id,
+#         user_answer=request.user_answer,
+#         question="",
+#         feedback="",
+#         technical_score=0,
+#         communication_score=0,
+#         session_id=None,
+#     ))
+#     return {
+#         "question":result['question'],
+#         "feedback":result['feedback'],
+#         "technical_score":result['technical_score'],
+#         "communication_score":result['communication_score'],
+#     }
 
 
 class QuestionRequest(BaseModel):
     job_id: int
 
 
-@api.post("/interview/question")
+@api.post("/interview/question",
+          dependencies=[Depends(get_current_user), Depends(ai_per_minute), Depends(ai_per_day)],)
 def get_interview_question(request: QuestionRequest, db: Session = Depends(get_db)):
     """Step 1: generates a question for this job, no answer yet."""
     return generate_interview_question(db, request.job_id)
@@ -239,22 +259,26 @@ class AnswerRequest(BaseModel):
     question: str = Field(max_length=1000)
     user_answer: str= Field(max_length=4000)
 
-
-@api.post("/interview/answer")
-def submit_interview_answer(request: AnswerRequest, db: Session = Depends(get_db)):
+@api.post("/interview/answer", dependencies=[Depends(ai_per_minute), Depends(ai_per_day)])
+def submit_interview_answer(
+    request: AnswerRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
     """Step 2: evaluates the given answer, saves the session + scores."""
     result = evaluate_interview_answer(request.question, request.user_answer)
     session_id = save_interview_session(
         db, request.job_id, request.user_answer,
         result["feedback"], result["technical_score"], result["communication_score"],
+        user_id=user.id,
     )
     result["session_id"] = session_id
     return result
 
 
 @api.get("/performance/trends")
-def get_progress_trends(db: Session = Depends(get_db)):
-    return build_score_trends(db)
+def get_progress_trends(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return build_score_trends(db, user.id)
 
 
 @api.get("/resumes")
