@@ -4,7 +4,6 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.db.models import Application, ApplicationStatus, Job
-from app.tools.embeddings import embed_text
 
 
 def save_matches(db: Session, jobs: list[dict], resume_id: int) -> None:
@@ -40,7 +39,7 @@ def save_matches(db: Session, jobs: list[dict], resume_id: int) -> None:
                 location=job["location"],
                 description=job["description"],
                 url=job["url"],
-                embedding=job["embedding"] if "embedding" in job else embed_text(job["description"]),
+                embedding_gemini=job.pop("embedding", None),
             )
     if new_rows:
         db.add_all(new_rows.values())

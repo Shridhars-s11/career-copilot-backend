@@ -29,7 +29,6 @@ None of these platforms offer a real API for individual developers. The only way
 |---|---|---|
 | Orchestration | LangGraph | Native support for stateful, multi-agent graphs and human-in-the-loop `interrupt()` |
 | LLM | Claude Haiku 4.5 (primary) / Gemini 2.5 Flash (fallback) | Cheap, fast, sufficient for this workload; Gemini used where billing setup was a blocker |
-| Embeddings | fastembed (ONNX, local, 384-dim) | Free, no API cost, and light enough to fit a 512MB free-tier deployment — swapped in after `sentence-transformers`' PyTorch dependency caused out-of-memory crashes on deploy |
 | Database | PostgreSQL + pgvector | Relational data (jobs, applications, sessions) and semantic search in one database |
 | Migrations | Alembic | Versioned, reviewable schema changes |
 | Backend | FastAPI + SQLAlchemy 2.0 | Async-capable API layer, typed ORM |

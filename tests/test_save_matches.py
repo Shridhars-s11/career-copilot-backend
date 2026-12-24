@@ -8,8 +8,7 @@ from app.db.models import Application, ApplicationStatus, Base, Job
 
 
 @pytest.fixture
-def setup(monkeypatch):
-    monkeypatch.setattr(batch, "embed_text", lambda text: [0.0] * 384)
+def setup():
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine)()

@@ -53,8 +53,8 @@ class Job(Base):
     description: Mapped[str] = mapped_column(Text)
     url: Mapped[str] = mapped_column(String(500))
     embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIM), nullable=True)
+    embedding_gemini: Mapped[list[float] | None] = mapped_column(Vector(768), nullable=True)
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
     applications: Mapped[list["Application"]] = relationship(back_populates="job")
 
 

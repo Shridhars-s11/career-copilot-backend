@@ -2,7 +2,6 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
-from app.tools.embeddings import embed_text
 from app.db.models import (
     Resume, Job, Application, ApplicationStatus, InterviewSession, PerformanceScore,
     SearchCache, ApiUsage, User
@@ -51,34 +50,6 @@ def get_job_by_source_id(db: Session, source: str, external_id: str) -> Job | No
         .order_by(Job.id)
     )
     return db.scalars(statement).first()
-
-
-def save_job(db: Session, job: dict) -> int:
-    """Returns the id of the Job row for this normalized job dict.
-
-    If this source has already given us this job, the existing row's id is returned and nothing
-    is added (so repeated searches don't pile up duplicates). Otherwise a new row is created.
-    """
-    existing = get_job_by_source_id(db, job['source'], job['external_id'])
-    if existing:
-        return existing.id
-
-    job_embeds = embed_text(job['description'])
-
-    new_job = Job(
-        source = job['source'],
-        external_id = job['external_id'],
-        title = job['title'],
-        company = job['company'],
-        location = job['location'],
-        description = job['description'],
-        url = job['url'],
-        embedding = job_embeds
-    )
-    db.add(new_job)
-    db.commit()
-    db.refresh(new_job)
-    return new_job.id
 
 
 def save_application(db: Session, job_id: int, resume_id: int, match_score: float | None = None) -> int:

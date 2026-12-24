@@ -24,7 +24,7 @@ GREENHOUSE_URL = "https://boards-api.greenhouse.io/v1/boards/{token}/jobs"
 LEVER_URL = "https://api.lever.co/v0/postings/{token}"
 HIMALAYAS_URL = "https://himalayas.app/jobs/api/search"
 
-REQUEST_TIMEOUT_SECONDS = 15
+REQUEST_TIMEOUT_SECONDS = 10
 MAX_WORKERS = 2                    # boards read in parallel
 BOARD_CACHE_SECONDS = 30 * 60      # how long a company's jobs are kept in memory
 MAX_DESCRIPTION_CHARS = 8000       # keeps embedding work and memory small
