@@ -282,8 +282,8 @@ def get_progress_trends(db: Session = Depends(get_db), user: User = Depends(get_
 
 
 @api.get("/resumes")
-def list_resumes(db: Session = Depends(get_db)):
-    resumes = get_all_resumes(db)
+def list_resumes(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    resumes = get_all_resumes(db, user.id)
     return [
         {
             "id": r.id,
