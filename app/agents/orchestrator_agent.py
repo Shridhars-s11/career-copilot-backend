@@ -5,7 +5,7 @@ from langgraph.graph import StateGraph, START, END
 
 from app.agents.job_finder_agent import app as job_finder_app
 from app.agents.resume_tailor_agent import app as resume_tailor_app
-from app.db.crud import get_application_by_job_id, update_application_status
+from app.db.crud import get_application, update_application_status
 from app.db.models import ApplicationStatus
 from app.db.session import SessionLocal
 
@@ -65,7 +65,7 @@ def approval_node(state: OrchestratorState) -> OrchestratorState:
     })
 
     db = SessionLocal()
-    application = get_application_by_job_id(db, state.best_job_id)
+    application = get_application(db, state.best_job_id, state.resume_id)
     if application is None:
         raise ValueError(f"No application found for job_id {state.best_job_id}")
     if decision == "approve":

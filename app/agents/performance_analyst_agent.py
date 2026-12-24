@@ -5,13 +5,14 @@ from langgraph.graph import StateGraph, START, END
 
 
 class PerformanceAnalystState(BaseModel):
+    user_id: int = 0
     trends: dict = {}
 
 
-def build_score_trends(db) -> dict:
+def build_score_trends(db,user_id: int) -> dict:
     """Groups all performance scores by category into chronological trend lists.
     Returns: {"technical": [{"date": ..., "score": ...}, ...], "communication": [{"date": ..., "score": ...}, ...]}"""
-    scores = get_all_performance_scores(db)
+    scores = get_all_performance_scores(db,user_id)
 
     trends = {}
     for s in scores:
@@ -23,7 +24,7 @@ def build_score_trends(db) -> dict:
 
 def performance_analyst_node(state: PerformanceAnalystState) -> PerformanceAnalystState:
     db = SessionLocal()
-    state.trends = build_score_trends(db)
+    state.trends = build_score_trends(db, state.user_id)
     db.close()
     return state
 

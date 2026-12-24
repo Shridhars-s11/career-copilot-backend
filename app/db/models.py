@@ -90,10 +90,10 @@ class InterviewSession(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     job_id: Mapped[int | None] = mapped_column(ForeignKey("jobs.id"), nullable=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     transcript: Mapped[str] = mapped_column(Text)   # Q&A text
     feedback: Mapped[str] = mapped_column(Text)     # coach's written feedback
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
     scores: Mapped[list["PerformanceScore"]] = relationship(back_populates="session")
 
 

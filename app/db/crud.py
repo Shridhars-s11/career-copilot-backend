@@ -28,11 +28,17 @@ def get_or_create_user(db: Session, google_sub: str, email: str, name: str = "")
     return user
 
 
-def save_resume(db: Session, raw_text: str, profile_summary: str, version_label: str = "master", is_master: bool = True) -> int:
+def save_resume(db: Session, 
+                raw_text: str, 
+                profile_summary: str, 
+                user_id : int | None = None,
+                version_label: str = "master", 
+                is_master: bool = True,) -> int:
     """Creates a new Resume row, returns its id."""
     resume = Resume(
         version_label=version_label,
         raw_text=raw_text,
+        user_id=user_id,
         profile_summary=profile_summary,
         is_master=is_master,
     )
@@ -82,12 +88,13 @@ def save_application(db: Session, job_id: int, resume_id: int, match_score: floa
 
 
 def save_interview_session(db: Session, job_id: int, transcript: str, feedback: str,
-                             technical_score: float, communication_score: float) -> int:
+                             technical_score: float, communication_score: float,user_id: int | None = None) -> int:
     """Creates an InterviewSession row plus two linked PerformanceScore rows (technical + communication)."""
     interview_sessions = InterviewSession(
         job_id = job_id,
         transcript = transcript,
-        feedback = feedback
+        user_id=user_id,
+        feedback = feedback,
     )
     db.add(interview_sessions)
     db.commit()
@@ -120,11 +127,15 @@ def get_job_by_id(db: Session, job_id: int) -> Job | None:
     return db.get(Job,job_id)
 
 
-def get_all_performance_scores(db: Session) -> list[PerformanceScore]:
-    """Returns every PerformanceScore row across all sessions, oldest first."""
-    statement = select(PerformanceScore).order_by(PerformanceScore.created_at)
-    scores = db.scalars(statement).all()
-    return scores
+def get_all_performance_scores(db: Session, user_id: int) -> list[PerformanceScore]:
+    """Returns this user's scores, oldest first."""
+    statement = (
+        select(PerformanceScore)
+        .join(InterviewSession, PerformanceScore.session_id == InterviewSession.id)
+        .where(InterviewSession.user_id == user_id)
+        .order_by(PerformanceScore.created_at)
+    )
+    return db.scalars(statement).all()
 
 
 def get_application_by_job_id(db: Session, job_id: int) -> Application | None:
@@ -141,9 +152,9 @@ def update_application_status(db: Session, application_id: int, new_status: Appl
     db.commit()
 
 
-def get_all_resumes(db: Session) -> list[Resume]:
-    """Returns every resume, newest first."""
-    statement = select(Resume).order_by(Resume.created_at.desc())
+def get_all_resumes(db: Session, user_id: int) -> list[Resume]:
+    """Returns this user's resumes, newest first."""
+    statement = select(Resume).where(Resume.user_id == user_id).order_by(Resume.created_at.desc())
     return db.scalars(statement).all()
 
 
@@ -194,11 +205,16 @@ def record_api_call(db: Session, source: str, month: str) -> None:
     db.commit()
 
 
-def get_master_resume_by_text(db: Session, raw_text: str):
-    """Returns the existing master resume with exactly this text, or None."""
+def get_master_resume_by_text(db: Session, raw_text: str, user_id: int):
+    """Returns this user's master resume with exactly this text, or None."""
     return (
         db.query(Resume)
-        .filter(Resume.raw_text == raw_text, Resume.is_master == True)  # noqa: E712
+        .filter(Resume.raw_text == raw_text, Resume.is_master == True, Resume.user_id == user_id)  # noqa: E712
         .order_by(Resume.id)
         .first()
     )
+
+
+def get_application(db: Session, job_id: int, resume_id: int) -> Application | None:
+    statement = select(Application).where(Application.job_id == job_id, Application.resume_id == resume_id)
+    return db.scalars(statement).first()
