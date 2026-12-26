@@ -218,3 +218,25 @@ def get_master_resume_by_text(db: Session, raw_text: str, user_id: int):
 def get_application(db: Session, job_id: int, resume_id: int) -> Application | None:
     statement = select(Application).where(Application.job_id == job_id, Application.resume_id == resume_id)
     return db.scalars(statement).first()
+
+
+def get_tracked_applications(db: Session, user_id: int):
+    """This user's (application, job) pairs, newest change first. Untouched matches are left out."""
+    statement = (
+        select(Application, Job)
+        .join(Job, Application.job_id == Job.id)
+        .join(Resume, Application.resume_id == Resume.id)
+        .where(Resume.user_id == user_id, Application.status != ApplicationStatus.DRAFT)
+        .order_by(Application.updated_at.desc())
+    )
+    return db.execute(statement).all()
+
+
+def set_application_status(db: Session, application_id: int, user_id: int, status: ApplicationStatus) -> bool:
+    """Returns False if the application doesn't exist or belongs to someone else."""
+    application = db.get(Application, application_id)
+    if application is None or application.resume.user_id != user_id:
+        return False
+    application.status = status
+    db.commit()
+    return True

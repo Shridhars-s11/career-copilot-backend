@@ -10,8 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 from app.tools.budget import SearchBudgetExhausted
 from app.tools.resume_parser import extract_raw_text, build_structured_profile
-from app.db.models import User
-from app.db.crud import save_resume,save_interview_session,get_resume_by_id, get_all_resumes,get_master_resume_by_text,get_or_create_user
+from app.db.models import User,ApplicationStatus
+from app.db.crud import save_resume,save_interview_session,get_resume_by_id, get_all_resumes,get_master_resume_by_text,get_or_create_user,get_tracked_applications, set_application_status
 from app.db.session import get_db
 from app.agents.orchestrator_agent import app as orchestrator_app, OrchestratorState , NoJobsFound
 #from app.agents.interview_coach_agent import app as interview_coach_app, InterviewCoachState,generate_interview_question, evaluate_interview_answer
@@ -99,6 +99,18 @@ UPLOAD_DIR = Path("data/resumes")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MIN_RESUME_CHARS = 250
 
+
+def parse_resume(raw_text: str) -> str:
+    try:
+        profile = build_structured_profile(raw_text)
+    except Exception:
+        logging.exception("Resume parsing failed")
+        raise HTTPException(status_code=503, detail="We couldn't process your resume right now. Please try again in a minute.")
+    if json.loads(profile).get("is_resume") is False:
+        raise HTTPException(status_code=400, detail="This doesn't look like a resume. Please upload your resume.")
+    return profile
+
+
 @api.post("/resume/upload", dependencies=[Depends(ai_per_minute), Depends(ai_per_day)])
 def upload_resume(file: UploadFile = File(...), db: Session = Depends(get_db),user: User = Depends(get_current_user),):
     dest = save_upload_safely(file, UPLOAD_DIR)
@@ -116,9 +128,13 @@ def upload_resume(file: UploadFile = File(...), db: Session = Depends(get_db),us
 
     existing = get_master_resume_by_text(db, raw_text,user.id)
     if existing:
+        if "skill_groups" not in json.loads(existing.profile_summary):
+            # saved before we extracted name and education, so read it again
+            existing.profile_summary = parse_resume(raw_text)
+            db.commit()
         return {"resume_id": existing.id, "profile": json.loads(existing.profile_summary)}
 
-    profile_json = build_structured_profile(raw_text)
+    profile_json = parse_resume(raw_text)
     resume_id = save_resume(
         db, raw_text=raw_text, profile_summary=profile_json,
         version_label="master", is_master=True,user_id=user.id,
@@ -171,7 +187,16 @@ def tailor_resume(request: TailorRequest,
                   db: Session = Depends(get_db),
                   user: User = Depends(get_current_user),):
     original = get_owned_resume(db, request.resume_id, user)  # check before spending an AI call
-    tailored = tailor_resume_for_job(db, request.resume_id, request.job_id)
+    
+    try:
+        tailored = tailor_resume_for_job(db, request.resume_id, request.job_id)
+    except Exception:
+        logging.exception("Tailoring failed")
+        raise HTTPException(status_code=503, detail="We couldn't tailor your resume right now. Please try again in a minute.")
+
+    if not tailored.get("changes_made"):  # already a good fit, so don't save an identical copy
+        unchanged = {**json.loads(original.profile_summary), "changes_made": False}
+        return {"new_resume_id": request.resume_id, "tailored_profile": unchanged}
 
     # 1. honesty check on ALL the text the model wrote
     text_to_check = " ".join(
@@ -217,30 +242,6 @@ def approve_application(
         "decision_made":request.decision,
         "workflow_finished":result.get("__interrupt__") is None,
     }
-
-# class InterviewRequest(BaseModel):
-#     job_id: int
-#     user_answer: str = Field(max_length=4000)
-
-
-# @api.post("/interview/practice")
-# def practice_interview(request: InterviewRequest):
-#     """Generates a question for this job and evaluates the given answer."""
-#     result = interview_coach_app.invoke(InterviewCoachState(
-#         job_id =request.job_id,
-#         user_answer=request.user_answer,
-#         question="",
-#         feedback="",
-#         technical_score=0,
-#         communication_score=0,
-#         session_id=None,
-#     ))
-#     return {
-#         "question":result['question'],
-#         "feedback":result['feedback'],
-#         "technical_score":result['technical_score'],
-#         "communication_score":result['communication_score'],
-#     }
 
 
 class QuestionRequest(BaseModel):
@@ -293,3 +294,42 @@ def list_resumes(db: Session = Depends(get_db), user: User = Depends(get_current
         }
         for r in resumes
     ]
+
+
+@api.get("/resume/{resume_id}")
+def view_resume(resume_id: int, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Returns one resume in full. A tailored copy keeps the original's name, contact and education."""
+    resume = get_owned_resume(db, resume_id, user)
+    profile = json.loads(resume.profile_summary)
+    change_summary = ""
+    if not resume.is_master:
+        change_summary = profile.get("change_summary", "")
+        master = get_master_resume_by_text(db, resume.raw_text, user.id)
+        if master:
+            rewritten = {k: profile[k] for k in ("summary", "skills", "projects") if k in profile}
+            profile = {**json.loads(master.profile_summary), **rewritten}
+    return {"profile": profile, "change_summary": change_summary}
+
+
+class StatusRequest(BaseModel):
+    status: Literal["awaiting_approval", "submitted", "interview", "offer", "rejected"]
+
+
+@api.get("/applications")
+def list_applications(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return [
+        {"id": a.id, "status": a.status.value, "job_id": j.id, "title": j.title, "company": j.company, "url": j.url}
+        for a, j in get_tracked_applications(db, user.id)
+    ]
+
+
+@api.patch("/applications/{application_id}")
+def change_application_status(
+    application_id: int,
+    request: StatusRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if not set_application_status(db, application_id, user.id, ApplicationStatus(request.status)):
+        raise HTTPException(status_code=404, detail="Application not found.")
+    return {"id": application_id, "status": request.status}
